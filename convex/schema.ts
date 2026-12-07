@@ -28,6 +28,13 @@ export const slot = v.object({
  * Sort d'une demande de report. `cancelled` : le match a été joué, ou tranché par un
  * forfait, avant qu'on y réponde — la demande n'a plus d'objet.
  */
+/** État d'une feuille de match. */
+export const sheetStatus = v.union(
+  v.literal("pending"),
+  v.literal("validated"),
+  v.literal("disputed"),
+);
+
 export const postponementStatus = v.union(
   v.literal("pending"),
   v.literal("accepted"),
@@ -226,6 +233,34 @@ export default defineSchema({
     result: v.optional(matchResult),
     // Équipe déclarée forfait, le cas échéant.
     forfeitAgainst: v.optional(v.id("teams")),
+    // De quoi défaire le forfait : l'état, la feuille et la négociation d'avant. Un
+    // forfait est une décision administrative, et une décision se retire — encore
+    // faut-il savoir vers quoi revenir. Rien dans le match forfait ne le dit : « Terminé
+    // 3-0 » se lit pareil qu'il ait été prononcé sur un match sans créneau ou sur une
+    // feuille déjà contestée. Le forfait emporte donc son annulation avec lui. Absent
+    // des forfaits prononcés avant cette reprise : `sheets.cancelForfeit` déduit alors
+    // ce qu'il peut et refuse le reste.
+    forfeitUndo: v.optional(
+      v.object({
+        state: matchState,
+        // Feuille d'avant le forfait. Absente quand le forfait l'a créée : l'annulation
+        // la supprime au lieu de la restaurer.
+        sheet: v.optional(
+          v.object({
+            sets: v.array(v.object({ home: v.number(), away: v.number() })),
+            status: sheetStatus,
+            deadline: v.optional(v.number()),
+            disputeReason: v.optional(v.string()),
+            settledBy: v.optional(v.id("users")),
+          }),
+        ),
+        // Ce que `closeNegotiation` a clos en prononçant le forfait, à rouvrir. Sans
+        // cette liste, un match rendu à « en attente de validation du créneau »
+        // n'aurait plus de proposition à valider : un état qui ne veut rien dire.
+        reopenedProposals: v.array(v.id("slotProposals")),
+        reopenedPostponements: v.array(v.id("postponementRequests")),
+      }),
+    ),
     // Tâche programmée qui appliquera la validation tacite en cours.
     tacitJobId: v.optional(v.id("_scheduled_functions")),
   })
@@ -273,7 +308,7 @@ export default defineSchema({
     matchId: v.id("matches"),
     sets: v.array(v.object({ home: v.number(), away: v.number() })),
     submittedBy: v.id("users"),
-    status: v.union(v.literal("pending"), v.literal("validated"), v.literal("disputed")),
+    status: sheetStatus,
     deadline: v.optional(v.number()),
     disputeReason: v.optional(v.string()),
     // Renseigné quand un administrateur arbitre ou corrige la feuille.

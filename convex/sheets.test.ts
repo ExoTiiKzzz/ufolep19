@@ -5,6 +5,7 @@ import { TACIT_DELAY_MS } from "../lib/rules/tacit";
 import { api } from "./_generated/api";
 import schema from "./schema";
 import {
+  BEFORE_WINDOW,
   forceConfirmed,
   modules,
   seedBothRosters,
@@ -396,6 +397,226 @@ test("un forfait est refusé aux responsables et sur un match déjà terminé", 
       forfeitingTeamId: s.homeTeamId,
     }),
   ).rejects.toThrow(/Action impossible dans l'état/i);
+});
+
+test("annuler un forfait rend au match l'état qu'il avait avant", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(BEFORE_WINDOW));
+  const t = convexTest(schema, modules);
+  const s = await setupChampionship(t);
+  const asAdmin = t.withIdentity({ subject: s.admin });
+
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  const match = await t.query(api.matches.get, { matchId: s.matchId });
+  expect(match?.state).toBe("planned");
+  expect(match?.forfeitAgainst).toBeUndefined();
+  expect(match?.result).toBeUndefined();
+  // La feuille que le forfait avait créée part avec lui : le match n'a plus rien transcrit.
+  expect(await t.run(async (ctx) => ctx.db.query("matchSheets").collect())).toHaveLength(0);
+});
+
+test("un forfait annulé sort du classement sans laisser de trace", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(BEFORE_WINDOW));
+  const t = convexTest(schema, modules);
+  const s = await setupChampionship(t);
+  const asAdmin = t.withIdentity({ subject: s.admin });
+
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  const penalised = await t.query(api.standings.byChampionship, {
+    championshipId: s.championshipId,
+  });
+  expect(penalised.find((row) => row.teamId === s.awayTeamId)?.forfeits).toBe(1);
+
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  const rows = await t.query(api.standings.byChampionship, {
+    championshipId: s.championshipId,
+  });
+  for (const row of rows) {
+    expect(row).toMatchObject({ played: 0, forfeits: 0, points: 0 });
+  }
+});
+
+test("annuler un forfait prononcé sur un créneau ferme ramène au créneau ferme", async () => {
+  const t = convexTest(schema, modules);
+  const { s } = await playedMatch(t);
+  const asAdmin = t.withIdentity({ subject: s.admin });
+
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  const match = await t.query(api.matches.get, { matchId: s.matchId });
+  expect(match?.state).toBe("confirmed");
+  expect(match?.slot?.at).toBe(SLOT_AT);
+});
+
+test("annuler un forfait rend la proposition de créneau que le forfait avait close", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(BEFORE_WINDOW));
+  const t = convexTest(schema, modules);
+  const s = await setupChampionship(t);
+  await t
+    .withIdentity({ subject: s.homeManager })
+    .mutation(api.negotiation.proposeSlot, { matchId: s.matchId, at: SLOT_AT, venue: "Coiroux" });
+
+  const asAdmin = t.withIdentity({ subject: s.admin });
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  expect(
+    (await t.run(async (ctx) => ctx.db.query("slotProposals").collect()))[0].status,
+  ).toBe("cancelled");
+
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  // Un « en attente de validation » sans proposition à valider serait un état mort.
+  expect((await t.query(api.matches.get, { matchId: s.matchId }))?.state).toBe("awaitingSlot");
+  expect(
+    (await t.run(async (ctx) => ctx.db.query("slotProposals").collect()))[0].status,
+  ).toBe("pending");
+
+  // Et l'échéance repart : le silence du visiteur confirme le créneau comme si de rien.
+  await vi.advanceTimersByTimeAsync(TACIT_DELAY_MS + 1_000);
+  expect((await t.query(api.matches.get, { matchId: s.matchId }))?.state).toBe("confirmed");
+});
+
+test("annuler un forfait rend la feuille qu'il avait écrasée, compositions comprises", async () => {
+  const t = convexTest(schema, modules);
+  const { s, rosters } = await playedMatch(t);
+  await t.withIdentity({ subject: s.homeManager }).mutation(api.sheets.submit, {
+    matchId: s.matchId,
+    sets: VALID_SETS,
+    homeLineup: rosters.home.slice(0, 6),
+    awayLineup: rosters.away.slice(0, 6),
+  });
+
+  const asAdmin = t.withIdentity({ subject: s.admin });
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  const match = await t.query(api.matches.get, { matchId: s.matchId });
+  expect(match?.state).toBe("awaitingSheet");
+  const sheet = await asAdmin.query(api.sheets.get, { matchId: s.matchId });
+  expect(sheet?.sets).toEqual(VALID_SETS);
+  expect(sheet?.status).toBe("pending");
+  expect(sheet?.homeLineup).toHaveLength(6);
+});
+
+test("la feuille rendue par l'annulation repart sur une échéance tacite entière", async () => {
+  const t = convexTest(schema, modules);
+  const { s, rosters } = await playedMatch(t);
+  await t.withIdentity({ subject: s.homeManager }).mutation(api.sheets.submit, {
+    matchId: s.matchId,
+    sets: VALID_SETS,
+    homeLineup: rosters.home.slice(0, 6),
+    awayLineup: rosters.away.slice(0, 6),
+  });
+
+  const asAdmin = t.withIdentity({ subject: s.admin });
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  // Trois jours sous forfait : c'est du temps de réaction que le visiteur n'a pas eu.
+  vi.setSystemTime(new Date(Date.now() + 3 * 86_400_000));
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+
+  const cancelledAt = Date.now();
+  const sheet = await asAdmin.query(api.sheets.get, { matchId: s.matchId });
+  expect(sheet?.deadline).toBe(cancelledAt + TACIT_DELAY_MS);
+
+  await vi.advanceTimersByTimeAsync(TACIT_DELAY_MS + 1_000);
+  expect((await t.query(api.matches.get, { matchId: s.matchId }))?.state).toBe("completed");
+});
+
+test("annuler un forfait est refusé à un responsable et sur un match qui n'en est pas un", async () => {
+  const t = convexTest(schema, modules);
+  const { s } = await playedMatch(t);
+
+  await expect(
+    t
+      .withIdentity({ subject: s.homeManager })
+      .mutation(api.sheets.cancelForfeit, { matchId: s.matchId }),
+  ).rejects.toThrow(/réservée aux administrateurs/i);
+
+  await expect(
+    t.withIdentity({ subject: s.admin }).mutation(api.sheets.cancelForfeit, {
+      matchId: s.matchId,
+    }),
+  ).rejects.toThrow(/n'est pas un forfait/i);
+});
+
+test("un forfait d'avant l'annulation se déduit du créneau resté en place", async () => {
+  const t = convexTest(schema, modules);
+  const { s } = await playedMatch(t);
+  const asAdmin = t.withIdentity({ subject: s.admin });
+
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  // Un forfait prononcé avant que l'instantané n'existe : on le lui retire.
+  await t.run(async (ctx) => ctx.db.patch(s.matchId, { forfeitUndo: undefined }));
+
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+  expect((await t.query(api.matches.get, { matchId: s.matchId }))?.state).toBe("confirmed");
+});
+
+test("un forfait d'avant l'annulation sans créneau revient à « planifié »", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(BEFORE_WINDOW));
+  const t = convexTest(schema, modules);
+  const s = await setupChampionship(t);
+  const asAdmin = t.withIdentity({ subject: s.admin });
+
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  await t.run(async (ctx) => ctx.db.patch(s.matchId, { forfeitUndo: undefined }));
+
+  await asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId });
+  const match = await t.query(api.matches.get, { matchId: s.matchId });
+  expect(match?.state).toBe("planned");
+  expect(match?.result).toBeUndefined();
+});
+
+test("un forfait d'avant l'annulation qui a écrasé une feuille est refusé plutôt que deviné", async () => {
+  const t = convexTest(schema, modules);
+  const { s, rosters } = await playedMatch(t);
+  await t.withIdentity({ subject: s.homeManager }).mutation(api.sheets.submit, {
+    matchId: s.matchId,
+    sets: VALID_SETS,
+    homeLineup: rosters.home.slice(0, 6),
+    awayLineup: rosters.away.slice(0, 6),
+  });
+
+  const asAdmin = t.withIdentity({ subject: s.admin });
+  await asAdmin.mutation(api.sheets.forfeit, {
+    matchId: s.matchId,
+    forfeitingTeamId: s.awayTeamId,
+  });
+  await t.run(async (ctx) => ctx.db.patch(s.matchId, { forfeitUndo: undefined }));
+
+  await expect(
+    asAdmin.mutation(api.sheets.cancelForfeit, { matchId: s.matchId }),
+  ).rejects.toThrow(/n'a pas été conservé/i);
 });
 
 test("une équipe étrangère au match ne peut pas être déclarée forfait", async () => {

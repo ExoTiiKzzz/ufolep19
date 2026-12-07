@@ -133,6 +133,9 @@ Confirmé ──date atteinte, saisie score+compos(receveur)──> À valider �
                                                              Litige ──arbitrage admin──> Terminé
 
 Forfait (admin) ────────────────────────────────────────────────────────────> Terminé (3-0)
+       ^                                                                           │
+       └────────────────────── annulation du forfait (admin) ──────────────────────┘
+                                  (retour à l'état d'avant)
 ```
 
 1. **Planifié** — le match existe (receveur, visiteur, journée), sans créneau.
@@ -356,6 +359,42 @@ d'une composition. Il termine le match sur un score conventionnel :
 - **3-0 en sets**, chaque set à **25-0** (donc 75-0 en points marqués) — **2-0** en plateau ;
 - **0 point de classement** pour l'équipe défaillante au premier forfait, puis une pénalité
   croissante (voir « Classement ») ; le vainqueur marque ses 3 points de victoire.
+
+### Annuler un forfait
+
+Un forfait n'est pas un fait de jeu, c'est une **décision** — et une décision se retire.
+Prononcée sur la mauvaise équipe ou le mauvais match, elle fausse le classement des deux
+clubs jusqu'à ce qu'on la défasse. Ni `sheets.correct` ni `sheets.record` n'y suffisent :
+tous deux laissent le match *terminé* sur un score, là où il ne doit plus rien avoir
+laissé. Ils répondent à « ce forfait était en fait un match joué » ; l'annulation répond à
+« ce forfait n'aurait jamais dû être prononcé ».
+
+`sheets.cancelForfeit` (administrateur) rend donc au match **l'état qui était le sien avant
+le forfait**, efface le résultat et la marque de forfait, et supprime la feuille que le
+forfait avait créée. Le match ressort du classement sans que `computeStandings` ait à
+connaître ce cas : il ne lit que les matchs terminés.
+
+Pour savoir vers quoi revenir, c'est le forfait lui-même qui emporte son annulation :
+`forfeit` consigne dans `matches.forfeitUndo` l'état d'avant, la feuille d'avant si elle
+existait, **et** ce que sa clôture de négociation a mis en « annulé ». Sans cet
+instantané, l'information serait perdue — « Terminé 3-0 » se lit pareil qu'on l'ait
+prononcé sur un match sans créneau ou sur une feuille déjà contestée.
+
+Trois conséquences à connaître :
+
+- **Les propositions et demandes closes par le forfait sont rouvertes.** Rendre son état
+  « en attente de validation du créneau » à un match sans lui rendre la proposition à
+  valider donnerait un état mort.
+- **L'échéance de validation tacite repart à zéro.** Le forfait l'avait annulée ; la
+  reprogrammer sur sa date initiale validerait à l'instant même un délai entre-temps
+  écoulé. C'est le forfait qui a mangé le temps de réaction du visiteur, pas lui.
+- **Les forfaits prononcés avant cette reprise n'ont pas d'instantané.** Ce qui leur a
+  survécu le dit à leur place : un créneau ferme ⇒ `confirmed`, une proposition encore en
+  attente ⇒ `awaitingSlot`, sinon `planned`. Le repli sur `planned` reste juste même quand
+  le match attendait une validation, puisque la proposition a été annulée avec le forfait.
+  Un seul cas est indécidable — une **composition** subsistante prouve qu'une feuille avait
+  été saisie et que le forfait l'a écrasée ; son score est perdu, et l'annulation **refuse**
+  plutôt que d'inventer un match qui n'a pas eu lieu.
 
 ## Classement
 

@@ -7,8 +7,9 @@ import {
   type MatchFormat,
   type SetScore,
 } from "../lib/rules/score";
+import { isForfeitableFrom } from "../lib/rules/match-lifecycle";
 import { parisParts } from "../lib/rules/paris-time";
-import { sheetTacitDeadline } from "../lib/rules/tacit";
+import { sheetTacitDeadline, slotTacitDeadline } from "../lib/rules/tacit";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -246,16 +247,21 @@ function playedSlot(
  * la clôt. Une demande de report en attente aussi — le report se demande après l'heure du
  * créneau, et le receveur peut saisir la feuille avant que l'adversaire ait répondu.
  */
-async function closeNegotiation(ctx: MutationCtx, match: Doc<"matches">) {
+async function closeNegotiation(
+  ctx: MutationCtx,
+  match: Doc<"matches">,
+): Promise<ClosedNegotiation> {
+  const closed: ClosedNegotiation = { proposals: [], postponements: [] };
   const requests = await ctx.db
     .query("postponementRequests")
     .withIndex("by_match", (q) => q.eq("matchId", match._id))
     .collect();
   for (const request of requests.filter((row) => row.status === "pending")) {
     await ctx.db.patch(request._id, { status: "cancelled" });
+    closed.postponements.push(request._id);
   }
   if (match.state !== "planned" && match.state !== "awaitingSlot") {
-    return;
+    return closed;
   }
   const proposals = await ctx.db
     .query("slotProposals")
@@ -263,11 +269,26 @@ async function closeNegotiation(ctx: MutationCtx, match: Doc<"matches">) {
     .collect();
   for (const proposal of proposals.filter((row) => row.status === "pending")) {
     await ctx.db.patch(proposal._id, { status: "cancelled" });
+    closed.proposals.push(proposal._id);
   }
   if (match.tacitJobId !== undefined) {
     await ctx.scheduler.cancel(match.tacitJobId);
   }
+  return closed;
 }
+
+/**
+ * Ce qu'une clôture de négociation a mis en « annulé ».
+ *
+ * Seul `forfeit` s'en sert : lui seul peut être défait, et rendre à un match son état
+ * d'« en attente de validation du créneau » sans lui rendre la proposition à valider
+ * donnerait un état qui ne veut rien dire. Une feuille saisie, elle, ne se défait pas —
+ * ses appelants jettent la valeur.
+ */
+type ClosedNegotiation = {
+  proposals: Id<"slotProposals">[];
+  postponements: Id<"postponementRequests">[];
+};
 
 /**
  * Le receveur transcrit la feuille de match : score par set et compositions des **deux**
@@ -486,7 +507,7 @@ export const forfeit = mutation({
       homeForfeits ? { home: set.away, away: set.home } : set,
     );
     const result = resultFrom(match, sets, format);
-    await closeNegotiation(ctx, match);
+    const closed = await closeNegotiation(ctx, match);
 
     if (match.tacitJobId !== undefined) {
       await ctx.scheduler.cancel(match.tacitJobId);
@@ -513,10 +534,193 @@ export const forfeit = mutation({
       result,
       forfeitAgainst: forfeitingTeamId,
       tacitJobId: undefined,
+      // Pris sur `match` et `existing`, lus **avant** les écritures ci-dessus : c'est le
+      // dernier instant où l'état et la feuille d'origine existent encore.
+      forfeitUndo: {
+        state: match.state,
+        sheet:
+          existing === null
+            ? undefined
+            : {
+                sets: existing.sets,
+                status: existing.status,
+                deadline: existing.deadline,
+                disputeReason: existing.disputeReason,
+                settledBy: existing.settledBy,
+              },
+        reopenedProposals: closed.proposals,
+        reopenedPostponements: closed.postponements,
+      },
     });
     return null;
   },
 });
+
+/**
+ * L'administrateur **annule** un forfait : le match redevient ce qu'il était avant.
+ *
+ * Un forfait n'est pas un fait de jeu, c'est une décision — et une décision se retire.
+ * Prononcé sur la mauvaise équipe ou le mauvais match, il fausse le classement des deux
+ * clubs (0 point pour l'un, 3 pour l'autre, 75-0 dans les ratios) tant qu'on ne l'a pas
+ * défait. Ni `correct` ni `record` n'y suffisent : tous deux laissent le match **terminé**
+ * sur un score, là où il faut qu'il n'ait rien laissé du tout.
+ *
+ * L'annulation restaure l'état, la feuille et la négociation consignés par `forfeit` dans
+ * `forfeitUndo`, puis efface le résultat, la marque de forfait et l'instantané lui-même.
+ * Le match sort du classement sans qu'aucun cas particulier y soit ajouté :
+ * `computeStandings` ne lit que les matchs terminés.
+ *
+ * **Forfaits prononcés avant cette reprise.** Ils n'ont pas d'instantané, et « Terminé
+ * 3-0 » ne dit pas d'où l'on venait. Ce qui a survécu au forfait le dit à sa place : le
+ * créneau ferme n'est pas effacé. D'où la déduction, dans cet ordre — un créneau ⇒
+ * `confirmed`, une proposition encore en attente ⇒ `awaitingSlot`, sinon `planned`. Le
+ * repli sur `planned` est le bon même quand le match attendait une validation : depuis
+ * que `forfeit` clôt la négociation, la proposition a été annulée, et un « en attente »
+ * sans proposition à valider serait un état mort. En revanche, si une composition
+ * subsiste, c'est qu'une feuille avait été saisie et que le forfait l'a écrasée : son
+ * score est perdu, et l'annulation **refuse** plutôt que d'inventer un match qui n'a pas
+ * eu lieu.
+ */
+export const cancelForfeit = mutation({
+  args: { matchId: v.id("matches") },
+  returns: v.null(),
+  handler: async (ctx, { matchId }) => {
+    await requireAdmin(ctx);
+    const match = await mustGetMatch(ctx, matchId);
+    if (match.forfeitAgainst === undefined) {
+      throw new ConvexError("Ce match n'est pas un forfait : il n'y a rien à annuler.");
+    }
+
+    const undo = match.forfeitUndo ?? (await deduceForfeitUndo(ctx, match));
+    if (!isForfeitableFrom(undo.state)) {
+      throw new ConvexError(
+        "L'état d'avant le forfait n'est pas un état d'où un forfait pouvait être prononcé.",
+      );
+    }
+
+    const sheet = await sheetOf(ctx, matchId);
+    if (sheet !== null) {
+      if (undo.sheet === undefined) {
+        // Le forfait avait créé la feuille : elle n'a jamais rien transcrit, elle part
+        // avec lui. Aucune composition à supprimer — un forfait n'en aligne pas.
+        await ctx.db.delete(sheet._id);
+      } else {
+        await ctx.db.patch(sheet._id, {
+          sets: undo.sheet.sets,
+          status: undo.sheet.status,
+          deadline: undo.sheet.deadline,
+          disputeReason: undo.sheet.disputeReason,
+          settledBy: undo.sheet.settledBy,
+        });
+      }
+    }
+
+    for (const proposalId of undo.reopenedProposals) {
+      await ctx.db.patch(proposalId, { status: "pending" });
+    }
+    for (const requestId of undo.reopenedPostponements) {
+      await ctx.db.patch(requestId, { status: "pending" });
+    }
+
+    // L'échéance tacite d'origine a été annulée par le forfait et ne se rallume pas : la
+    // reprogrammer sur sa date initiale validerait à l'instant même un délai entre-temps
+    // écoulé. Le visiteur repart donc d'une échéance **fraîche** — c'est le forfait qui
+    // lui a mangé son temps de réaction, pas lui.
+    const tacitJobId = await rearmTacit(ctx, match, undo.state);
+
+    await ctx.db.patch(matchId, {
+      state: undo.state,
+      result: undefined,
+      forfeitAgainst: undefined,
+      forfeitUndo: undefined,
+      tacitJobId,
+    });
+    return null;
+  },
+});
+
+type ForfeitUndo = NonNullable<Doc<"matches">["forfeitUndo"]>;
+
+/**
+ * L'instantané qu'un forfait d'avant la reprise n'a pas laissé, reconstitué à partir de
+ * ce qui lui a survécu. Voir `cancelForfeit` pour le raisonnement et sa limite.
+ */
+async function deduceForfeitUndo(
+  ctx: MutationCtx,
+  match: Doc<"matches">,
+): Promise<ForfeitUndo> {
+  const lineup = await ctx.db
+    .query("lineupEntries")
+    .withIndex("by_match", (q) => q.eq("matchId", match._id))
+    .first();
+  if (lineup !== null) {
+    throw new ConvexError(
+      "Ce forfait a remplacé une feuille de match déjà saisie, dont le score n'a pas été " +
+        "conservé : l'annuler reviendrait à inventer un résultat. Corrigez plutôt le score " +
+        "depuis l'administration du match.",
+    );
+  }
+  const empty = { reopenedProposals: [], reopenedPostponements: [] };
+  if (match.slot !== undefined) {
+    return { state: "confirmed", ...empty };
+  }
+  const pending = await pendingProposalOf(ctx, match._id);
+  return { state: pending === null ? "planned" : "awaitingSlot", ...empty };
+}
+
+async function pendingProposalOf(ctx: MutationCtx, matchId: Id<"matches">) {
+  const proposals = await ctx.db
+    .query("slotProposals")
+    .withIndex("by_match", (q) => q.eq("matchId", matchId))
+    .collect();
+  return proposals.find((proposal) => proposal.status === "pending") ?? null;
+}
+
+/**
+ * Reprogramme l'échéance tacite due à l'état restauré, et rend l'identifiant de la tâche.
+ *
+ * Les états qui n'attendent personne — `planned`, `confirmed`, `disputed` — n'en ont
+ * aucune. Un créneau dont l'heure approche, ou qui tombe hors de la fenêtre de sa
+ * journée, n'en a pas non plus : `slotTacitDeadline` rend alors `null` et la validation
+ * explicite redevient obligatoire, ce qui est exactement la règle qui s'y applique
+ * (ADR-0006).
+ */
+async function rearmTacit(
+  ctx: MutationCtx,
+  match: Doc<"matches">,
+  state: Doc<"matches">["state"],
+): Promise<Id<"_scheduled_functions"> | undefined> {
+  const now = Date.now();
+  if (state === "awaitingSlot") {
+    const pending = await pendingProposalOf(ctx, match._id);
+    const matchday = await ctx.db.get(match.matchdayId);
+    if (pending === null || matchday === null) {
+      return undefined;
+    }
+    const deadline = slotTacitDeadline(now, pending.at, matchday);
+    await ctx.db.patch(pending._id, { deadline: deadline ?? undefined });
+    if (deadline === null) {
+      return undefined;
+    }
+    return await ctx.scheduler.runAt(deadline, internal.negotiation.applyTacitSlot, {
+      matchId: match._id,
+      proposalId: pending._id,
+    });
+  }
+  if (state === "awaitingSheet") {
+    const sheet = await sheetOf(ctx, match._id);
+    if (sheet === null) {
+      return undefined;
+    }
+    const deadline = sheetTacitDeadline(now);
+    await ctx.db.patch(sheet._id, { deadline });
+    return await ctx.scheduler.runAt(deadline, internal.sheets.applyTacitSheet, {
+      matchId: match._id,
+      sheetId: sheet._id,
+    });
+  }
+  return undefined;
+}
 
 /** L'administrateur corrige la feuille d'un match déjà terminé. */
 export const correct = mutation({
