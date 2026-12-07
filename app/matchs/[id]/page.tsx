@@ -121,6 +121,7 @@ export default function MatchPage() {
   const disputeSheet = useMutation(api.sheets.dispute);
   const settleDispute = useMutation(api.sheets.settleDispute);
   const forfeit = useMutation(api.sheets.forfeit);
+  const cancelForfeit = useMutation(api.sheets.cancelForfeit);
   const recordResult = useMutation(api.sheets.record);
   const fixSlot = useMutation(api.negotiation.fixSlot);
   const updateMatch = useMutation(api.matches.update);
@@ -223,6 +224,19 @@ export default function MatchPage() {
       setSheetSets(setInputsFrom(correctedSheet.sets, format));
       setHomeLineup(correctedSheet.homeLineup.map((player) => player._id));
       setAwayLineup(correctedSheet.awayLineup.map((player) => player._id));
+    }
+  }
+
+  // Plus de feuille du tout : la grille repart vide. Annuler un forfait en supprime une,
+  // et sans ça la saisie qui s'ouvre derrière resterait préremplie du score conventionnel
+  // — 25-0, 25-0, 25-0 — qu'un enregistrement transformerait en résultat joué. Le repère
+  // ne bouge plus ensuite, donc une saisie en cours n'est jamais écrasée. Les compositions
+  // n'ont pas besoin du même soin : un forfait n'en aligne aucune.
+  if (sheet === null) {
+    const key = `${match.state}:sans-feuille`;
+    if (key !== correctionSeed) {
+      setCorrectionSeed(key);
+      setSheetSets(emptySetInputs(format));
     }
   }
 
@@ -813,6 +827,34 @@ export default function MatchPage() {
                   }
                 >
                   Arrêter ce score
+                </Button>
+              </CardContent>
+            </Card>
+          ) : null}
+
+          {history.iAmAdmin && match.forfeitAgainst !== undefined ? (
+            <Card className="mt-6">
+              <CardHeader>
+                <CardTitle className="text-base">Annuler le forfait</CardTitle>
+                <CardDescription>
+                  Le match retrouve l&apos;état qui était le sien avant le forfait : score
+                  conventionnel effacé, sortie du classement. À utiliser quand le forfait a
+                  été prononcé par erreur — sur la mauvaise équipe ou le mauvais match. Pour
+                  le remplacer par un résultat joué, c&apos;est la saisie administrateur
+                  qu&apos;il faut, pas l&apos;annulation.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    guard(
+                      () => cancelForfeit({ matchId }),
+                      "Forfait annulé : le match est revenu à son état d'avant.",
+                    )
+                  }
+                >
+                  Annuler le forfait
                 </Button>
               </CardContent>
             </Card>

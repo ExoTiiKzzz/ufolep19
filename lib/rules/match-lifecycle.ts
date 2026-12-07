@@ -69,6 +69,21 @@ const RULES: Record<MatchTransition, Rule> = {
   },
 };
 
+/**
+ * États depuis lesquels un forfait a pu être prononcé.
+ *
+ * C'est aussi, et c'est tout l'intérêt de le nommer ici, l'ensemble des cibles légales
+ * d'une **annulation** de forfait : annuler, c'est revenir d'où l'on venait, et on ne
+ * peut revenir que d'un état d'où le forfait partait. La liste vit donc à un seul
+ * endroit — ajouter un état forfaitable sans ouvrir son retour serait un aller simple.
+ */
+export const FORFEITABLE_STATES: readonly MatchState[] = RULES.forfeit.from;
+
+/** Vrai si un forfait a pu être prononcé depuis cet état — donc si l'annulation peut y revenir. */
+export function isForfeitableFrom(state: MatchState): boolean {
+  return FORFEITABLE_STATES.includes(state);
+}
+
 export class TransitionError extends Error {}
 
 /**
@@ -119,3 +134,9 @@ export const transitionLabels: Record<MatchTransition, string> = {
   fixSlot: "fixer le créneau",
   forfeit: "prononcer un forfait",
 };
+
+/**
+ * Libellé de l'annulation d'un forfait. Elle n'est pas une transition du tableau : son
+ * état d'arrivée n'est pas fixe, c'est celui d'avant le forfait.
+ */
+export const CANCEL_FORFEIT_LABEL = "annuler le forfait";
